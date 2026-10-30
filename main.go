@@ -30,7 +30,7 @@ func main() {
 	currEnv := os.Getenv("ENV")
 	// Initialize structured logging
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-		Level: slog.LevelInfo,
+		Level: slog.LevelDebug,
 	}))
 	slog.SetDefault(logger)
 
@@ -42,6 +42,7 @@ func main() {
 	}
 	handlers.SetAuthConfig(authCfg)
 
+	// TODO: move this to db package
 	// Initialize database connection (optional)
 	dbPool, err := db.InitDB()
 	if err != nil {
@@ -89,6 +90,7 @@ func main() {
 
 	// Create router
 	r := chi.NewRouter()
+	r.Use(chiMiddleware.Logger)
 
 	// Middleware stack
 	r.Use(chiMiddleware.RequestID)
@@ -98,7 +100,6 @@ func main() {
 	// only use this behind a proxy that also overwrites X-Real-IP.
 	r.Use(chiMiddleware.ClientIPFromHeader("X-Real-IP"))
 	r.Use(chiMiddleware.NoCache)
-	r.Use(chiMiddleware.Logger)
 	r.Use(chiMiddleware.Recoverer)
 	r.Use(chiMiddleware.Timeout(60 * time.Second))
 	// An empty AllowedOrigins list means "allow all" in go-chi/cors, so always

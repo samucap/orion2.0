@@ -3,3 +3,4 @@ build
 output
 .cursor
 *.DS_Store
+.grok
