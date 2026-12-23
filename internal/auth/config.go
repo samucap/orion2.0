@@ -23,13 +23,34 @@ const (
 	// Rotation must not extend it.
 	DemoRefreshTTL = time.Hour
 
-	RoleUser = "user"
-	RoleDemo = "demo"
+	RoleUser  = "user"
+	RoleDemo  = "demo"
+	RoleAdmin = "admin"
 )
+
+func roleRank(role string) int {
+	switch role {
+	case RoleDemo:
+		return 1
+	case RoleUser:
+		return 2
+	case RoleAdmin:
+		return 3
+	default:
+		return 0
+	}
+}
 
 // ValidRole reports whether role is one this server will sign or accept.
 func ValidRole(role string) bool {
-	return role == RoleUser || role == RoleDemo
+	return roleRank(role) > 0
+}
+
+// RoleAtLeast reports whether have is a valid role whose privilege level
+// meets or exceeds minRole (demo < user < admin).
+func RoleAtLeast(have, minRole string) bool {
+	haveRank, minRank := roleRank(have), roleRank(minRole)
+	return haveRank > 0 && minRank > 0 && haveRank >= minRank
 }
 
 // accessClaims is the only access-token claim set. Role is copied from

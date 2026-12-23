@@ -42,25 +42,46 @@ func TestIssueAccessToken_IncludesSubExpJti(t *testing.T) {
 	cfg, err := NewConfig(testSecret, 15*time.Minute)
 	require.NoError(t, err)
 
-	tokenStr, expiresAt, err := IssueAccessToken(cfg, 42, RoleUser)
-	require.NoError(t, err)
+	for _, role := range []string{RoleDemo, RoleUser, RoleAdmin} {
+		tokenStr, expiresAt, err := IssueAccessToken(cfg, 42, role)
+		require.NoError(t, err, "role=%s", role)
 
-	claims := &accessClaims{}
-	parsed, err := jwt.ParseWithClaims(tokenStr, claims, func(*jwt.Token) (interface{}, error) {
-		return []byte(testSecret), nil
-	}, jwt.WithValidMethods([]string{"HS256"}))
-	require.NoError(t, err)
-	require.True(t, parsed.Valid)
-	assert.Equal(t, "42", claims.Subject)
-	assert.Equal(t, RoleUser, claims.Role)
-	assert.NotEmpty(t, claims.ID)
-	assert.WithinDuration(t, time.Now().Add(15*time.Minute), expiresAt, 5*time.Second)
+		claims := &accessClaims{}
+		parsed, err := jwt.ParseWithClaims(tokenStr, claims, func(*jwt.Token) (interface{}, error) {
+			return []byte(testSecret), nil
+		}, jwt.WithValidMethods([]string{"HS256"}))
+		require.NoError(t, err)
+		require.True(t, parsed.Valid)
+		assert.Equal(t, "42", claims.Subject)
+		assert.Equal(t, role, claims.Role)
+		assert.NotEmpty(t, claims.ID)
+		assert.WithinDuration(t, time.Now().Add(15*time.Minute), expiresAt, 5*time.Second)
+	}
 }
 
 func TestIssueAccessToken_RejectsUnknownRole(t *testing.T) {
 	cfg, err := NewConfig(testSecret, 15*time.Minute)
 	require.NoError(t, err)
 
-	_, _, err = IssueAccessToken(cfg, 42, "admin")
-	require.Error(t, err)
+	for _, bad := range []string{"", "superadmin", "guest", "ADMIN"} {
+		_, _, err = IssueAccessToken(cfg, 42, bad)
+		require.Error(t, err, "role=%q", bad)
+	}
+}
+
+func TestRoleAtLeast_Hierarchy(t *testing.T) {
+	assert.True(t, RoleAtLeast(RoleDemo, RoleDemo))
+	assert.False(t, RoleAtLeast(RoleDemo, RoleUser))
+	assert.False(t, RoleAtLeast(RoleDemo, RoleAdmin))
+
+	assert.True(t, RoleAtLeast(RoleUser, RoleDemo))
+	assert.True(t, RoleAtLeast(RoleUser, RoleUser))
+	assert.False(t, RoleAtLeast(RoleUser, RoleAdmin))
+
+	assert.True(t, RoleAtLeast(RoleAdmin, RoleDemo))
+	assert.True(t, RoleAtLeast(RoleAdmin, RoleUser))
+	assert.True(t, RoleAtLeast(RoleAdmin, RoleAdmin))
+
+	assert.False(t, RoleAtLeast("unknown", RoleDemo))
+	assert.False(t, RoleAtLeast(RoleAdmin, "unknown"))
 }

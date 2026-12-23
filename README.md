@@ -1,7 +1,5 @@
 ### Local Docker
 
-`.env` is excluded from the image build (see `.dockerignore`). Compose injects it at **run** time.
-
 ```bash
 cp .env.example .env   # set JWT_SECRET (required); Postgres vars optional
 docker compose up --build

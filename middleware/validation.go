@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,45 @@ import (
 // (ChangePasswordRequest) is under 400 bytes, so 16 KiB leaves ~40x headroom.
 const MaxBodyBytes = 16 << 10
 
+// MaxPasswordBytes is bcrypt's input limit; longer passwords fail to hash.
+const MaxPasswordBytes = 72
+
+var (
+	reUpper   = regexp.MustCompile(`[A-Z]`)
+	reLower   = regexp.MustCompile(`[a-z]`)
+	reDigit   = regexp.MustCompile(`[0-9]`)
+	reSpecial = regexp.MustCompile(`[!@#$%^&*()_+\-=\[\]{};':"\\|,.<>\/?~]`)
+)
+
+// ValidatePassword enforces password complexity and bcrypt's 72-byte limit.
+func ValidatePassword(password string) error {
+	if len(password) < 12 {
+		return errors.New("password too short")
+	}
+	if len(password) > MaxPasswordBytes {
+		return errors.New("password exceeds 72 bytes")
+	}
+	if !reUpper.MatchString(password) {
+		return errors.New("password must contain at least one uppercase letter")
+	}
+	if !reLower.MatchString(password) {
+		return errors.New("password must contain at least one lowercase letter")
+	}
+	if !reDigit.MatchString(password) {
+		return errors.New("password must contain at least one digit")
+	}
+	if !reSpecial.MatchString(password) {
+		return errors.New("password must contain at least one special character")
+	}
+	return nil
+}
+
+// Normalizer may be implemented by request structs to canonicalize fields
+// (e.g. trimming and lowercasing emails) before struct validation runs.
+type Normalizer interface {
+	Normalize()
+}
+
 var Validate *validator.Validate
 
 func init() {
@@ -30,6 +70,20 @@ func init() {
 	Validate.RegisterValidation("safe_string", func(fl validator.FieldLevel) bool {
 		val := fl.Field().String()
 		return !strings.ContainsAny(val, "<>")
+	})
+
+	// max_bytes=N checks UTF-8 byte length (unlike validator's max=N which counts runes).
+	Validate.RegisterValidation("max_bytes", func(fl validator.FieldLevel) bool {
+		limit, err := strconv.Atoi(fl.Param())
+		if err != nil || limit < 0 {
+			panic("max_bytes: invalid parameter " + fl.Param())
+		}
+		return len(fl.Field().String()) <= limit
+	})
+
+	// strong_password enforces ValidatePassword (12-72 bytes + upper/lower/digit/special).
+	Validate.RegisterValidation("strong_password", func(fl validator.FieldLevel) bool {
+		return ValidatePassword(fl.Field().String()) == nil
 	})
 
 	// uint_lte=N accepts a base-10 unsigned integer string whose value is <= N.
@@ -53,41 +107,61 @@ func init() {
 	})
 }
 
-// ValidateBody is a generic middleware that decodes a JSON body into struct T,
-// validates it using validator/v10, and if successful, passes it to the next handler.
-// Bodies over MaxBodyBytes get 413; unknown fields or trailing data get 400.
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+// ValidateBody is a generic middleware that decodes a JSON object body into
+// struct T, runs Normalize() if T implements Normalizer, validates it using
+// validator/v10, and passes it to the next handler.
+// Bodies over MaxBodyBytes get 413; non-object/null/empty bodies, unknown
+// fields, trailing data, or failed validation rules get 400.
 func ValidateBody[T any](next func(http.ResponseWriter, *http.Request, T)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
 
-		var req T
-		dec := json.NewDecoder(r.Body)
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil {
+		bodyBytes, err := io.ReadAll(r.Body)
+		if err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
-				http.Error(w, `{"error":"Request body too large"}`, http.StatusRequestEntityTooLarge)
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "Request body too large")
 				return
 			}
+			slog.Warn("Failed to read request body", "error", err)
+			writeJSONError(w, http.StatusBadRequest, "Invalid JSON format")
+			return
+		}
+
+		trimmed := bytes.TrimSpace(bodyBytes)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			writeJSONError(w, http.StatusBadRequest, "Invalid JSON format")
+			return
+		}
+
+		var req T
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
 			slog.Warn("Failed to decode JSON body", "error", err, "type", fmt.Sprintf("%T", req))
-			http.Error(w, `{"error":"Invalid JSON format"}`, http.StatusBadRequest)
+			writeJSONError(w, http.StatusBadRequest, "Invalid JSON format")
 			return
 		}
 
 		// Exactly one JSON value is allowed.
 		if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				http.Error(w, `{"error":"Request body too large"}`, http.StatusRequestEntityTooLarge)
-				return
-			}
-			http.Error(w, `{"error":"Invalid JSON format"}`, http.StatusBadRequest)
+			writeJSONError(w, http.StatusBadRequest, "Invalid JSON format")
 			return
+		}
+
+		if n, ok := any(&req).(Normalizer); ok {
+			n.Normalize()
 		}
 
 		if err := Validate.Struct(&req); err != nil {
 			slog.Warn("Body validation failed", "error", err, "type", fmt.Sprintf("%T", req))
-			http.Error(w, `{"error":"Validation failed. Please check your inputs."}`, http.StatusBadRequest)
+			writeJSONError(w, http.StatusBadRequest, "Validation failed. Please check your inputs.")
 			return
 		}
 
@@ -105,26 +179,26 @@ func ValidateQuery[T any](next func(http.ResponseWriter, *http.Request, T)) http
 		query, err := parseStrictQuery(r.URL.RawQuery)
 		if err != nil {
 			slog.Warn("Query parse failed", "error", err, "type", fmt.Sprintf("%T", req))
-			http.Error(w, `{"error":"Invalid query parameters."}`, http.StatusBadRequest)
+			writeJSONError(w, http.StatusBadRequest, "Invalid query parameters.")
 			return
 		}
 
 		jsonBytes, err := json.Marshal(query)
 		if err != nil {
-			http.Error(w, `{"error":"Invalid query parameters."}`, http.StatusBadRequest)
+			writeJSONError(w, http.StatusBadRequest, "Invalid query parameters.")
 			return
 		}
 		dec := json.NewDecoder(bytes.NewReader(jsonBytes))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&req); err != nil {
 			slog.Warn("Query decode failed", "error", err, "type", fmt.Sprintf("%T", req))
-			http.Error(w, `{"error":"Invalid query parameters."}`, http.StatusBadRequest)
+			writeJSONError(w, http.StatusBadRequest, "Invalid query parameters.")
 			return
 		}
 
 		if err := Validate.Struct(&req); err != nil {
 			slog.Warn("Query validation failed", "error", err, "type", fmt.Sprintf("%T", req))
-			http.Error(w, `{"error":"Invalid query parameters."}`, http.StatusBadRequest)
+			writeJSONError(w, http.StatusBadRequest, "Invalid query parameters.")
 			return
 		}
 

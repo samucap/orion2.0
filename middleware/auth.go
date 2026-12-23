@@ -109,13 +109,13 @@ func Auth(cfg auth.Config) func(http.Handler) http.Handler {
 	}
 }
 
-// RequireRole allows only tokens whose role claim equals role.
-// Use it on mutating routes. Demo sessions fail with 403.
-func RequireRole(role string) func(http.Handler) http.Handler {
+// RequireRole allows only tokens whose role claim meets or exceeds minRole
+// (demo < user < admin). Use it on mutating or privileged routes.
+func RequireRole(minRole string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			claims, ok := UserFromContext(r.Context())
-			if !ok || claims.Role != role {
+			if !ok || !auth.RoleAtLeast(claims.Role, minRole) {
 				http.Error(w, `{"error":"Forbidden"}`, http.StatusForbidden)
 				return
 			}

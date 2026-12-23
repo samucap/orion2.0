@@ -40,32 +40,61 @@ func TestAuthMiddleware_MissingRole(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 }
 
-func TestRequireRole_DemoForbiddenUserAllowed(t *testing.T) {
+func TestRequireRole_Hierarchy(t *testing.T) {
 	setAuthEnv(t)
 	cfg := testAuthConfig(t)
-	reached := false
+
 	r := chi.NewRouter()
 	r.Use(middleware.Auth(cfg))
-	r.With(middleware.RequireRole(auth.RoleUser)).Put("/profile", func(w http.ResponseWriter, r *http.Request) {
-		reached = true
+	r.Route("/profile", func(r chi.Router) {
+		r.Get("/", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		r.Group(func(r chi.Router) {
+			r.Use(middleware.RequireRole(auth.RoleUser))
+			r.Put("/", func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			})
+		})
+	})
+	r.With(middleware.RequireRole(auth.RoleAdmin)).Post("/cache/clear", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	demo, _, err := auth.IssueAccessToken(cfg, 7, auth.RoleDemo)
+	demoTok, _, err := auth.IssueAccessToken(cfg, 7, auth.RoleDemo)
 	require.NoError(t, err)
-	req := httptest.NewRequest(http.MethodPut, "/profile", nil)
-	req.Header.Set("Authorization", "Bearer "+demo)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	assert.Equal(t, http.StatusForbidden, w.Code)
-	assert.False(t, reached)
+	userTok, _, err := auth.IssueAccessToken(cfg, 7, auth.RoleUser)
+	require.NoError(t, err)
+	adminTok, _, err := auth.IssueAccessToken(cfg, 7, auth.RoleAdmin)
+	require.NoError(t, err)
 
-	user, _, err := auth.IssueAccessToken(cfg, 7, auth.RoleUser)
-	require.NoError(t, err)
-	req = httptest.NewRequest(http.MethodPut, "/profile", nil)
-	req.Header.Set("Authorization", "Bearer "+user)
-	w = httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.True(t, reached)
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		token  string
+		want   int
+	}{
+		{"GET /profile allows demo", http.MethodGet, "/profile", demoTok, http.StatusOK},
+		{"GET /profile allows user", http.MethodGet, "/profile", userTok, http.StatusOK},
+		{"GET /profile allows admin", http.MethodGet, "/profile", adminTok, http.StatusOK},
+
+		{"PUT /profile forbids demo", http.MethodPut, "/profile", demoTok, http.StatusForbidden},
+		{"PUT /profile allows user", http.MethodPut, "/profile", userTok, http.StatusOK},
+		{"PUT /profile allows admin", http.MethodPut, "/profile", adminTok, http.StatusOK},
+
+		{"POST /cache/clear forbids demo", http.MethodPost, "/cache/clear", demoTok, http.StatusForbidden},
+		{"POST /cache/clear forbids user", http.MethodPost, "/cache/clear", userTok, http.StatusForbidden},
+		{"POST /cache/clear allows admin", http.MethodPost, "/cache/clear", adminTok, http.StatusOK},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			assert.Equal(t, tc.want, w.Code)
+		})
+	}
 }

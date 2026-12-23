@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	chiMiddleware "github.com/go-chi/chi/v5/middleware"
 	"github.com/samucap/orion2.0/handlers"
+	"github.com/samucap/orion2.0/internal/auth"
 	"github.com/samucap/orion2.0/middleware"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -33,6 +34,10 @@ func TestValidateBody_Strictness(t *testing.T) {
 		want int
 	}{
 		{"valid", `{"email":"a@b.co"}`, http.StatusOK},
+		{"empty body", ``, http.StatusBadRequest},
+		{"whitespace body", `   `, http.StatusBadRequest},
+		{"null body", `null`, http.StatusBadRequest},
+		{"array body", `[]`, http.StatusBadRequest},
 		{"unknown field", `{"email":"a@b.co","role":"admin"}`, http.StatusBadRequest},
 		{"trailing JSON value", `{"email":"a@b.co"}{"email":"c@d.co"}`, http.StatusBadRequest},
 		{"trailing garbage", `{"email":"a@b.co"} x`, http.StatusBadRequest},
@@ -44,20 +49,69 @@ func TestValidateBody_Strictness(t *testing.T) {
 			w := httptest.NewRecorder()
 			strictBodyHandler().ServeHTTP(w, req)
 			assert.Equal(t, tt.want, w.Code, w.Body.String())
+			if tt.want != http.StatusOK {
+				assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+			}
 		})
 	}
+}
+
+func TestValidateBody_NullRejectedForEmptyStruct(t *testing.T) {
+	h := middleware.ValidateBody(func(w http.ResponseWriter, r *http.Request, _ handlers.DemoRequest) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	for _, body := range []string{``, `null`, `[]`} {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusBadRequest, w.Code, "body=%q", body)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{}`))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusOK, w.Code)
+}
+
+func TestValidateBody_NormalizesEmailBeforeValidation(t *testing.T) {
+	var got handlers.LoginRequest
+	h := middleware.ValidateBody(func(w http.ResponseWriter, r *http.Request, req handlers.LoginRequest) {
+		got = req
+		w.WriteHeader(http.StatusOK)
+	})
+
+	body := `{"email":"  User@Example.COM  ","password":"ValidPassword1!"}`
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, "user@example.com", got.Email)
+	assert.Equal(t, "ValidPassword1!", got.PW)
 }
 
 func TestValidateBody_PasswordOver72BytesRejected(t *testing.T) {
 	setAuthEnv(t)
 	r := chi.NewRouter()
 	r.Post("/signup", middleware.ValidateBody(handlers.Signup))
+	r.Post("/login", middleware.ValidateBody(handlers.Login))
 
+	// 84 ASCII bytes (>72)
 	body := `{"email":"a@b.co","password":"Aa1!` + strings.Repeat("x", 80) + `"}`
 	req := httptest.NewRequest(http.MethodPost, "/signup", strings.NewReader(body))
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	// 20 four-byte UTF-8 runes = 24 chars total, but 84 bytes (>72 bcrypt limit)
+	multiByteBody := `{"email":"a@b.co","password":"Aa1!` + strings.Repeat("🔒", 20) + `"}`
+	for _, path := range []string{"/signup", "/login"} {
+		req = httptest.NewRequest(http.MethodPost, path, strings.NewReader(multiByteBody))
+		w = httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusBadRequest, w.Code, "path=%s", path)
+	}
 }
 
 func eventsQueryHandler(got *handlers.GetEventsV2Request) http.HandlerFunc {
@@ -86,6 +140,9 @@ func TestValidateQuery_EventsV2(t *testing.T) {
 		{"offset too large", "offset=10001", http.StatusBadRequest},
 		{"non-digit tag id", "tag_id=1.5", http.StatusBadRequest},
 		{"bad boolean", "active=yes", http.StatusBadRequest},
+		{"invalid calendar date", "end_date_max=2026-99-99", http.StatusBadRequest},
+		{"non-date string", "start_date_min=not-a-date", http.StatusBadRequest},
+		{"semicolon separator", "tag_id=1;limit=2", http.StatusBadRequest},
 		{"malformed escape", "tag_id=%zz", http.StatusBadRequest},
 	}
 	for _, tt := range tests {
@@ -95,6 +152,9 @@ func TestValidateQuery_EventsV2(t *testing.T) {
 			w := httptest.NewRecorder()
 			eventsQueryHandler(&got).ServeHTTP(w, req)
 			assert.Equal(t, tt.want, w.Code, w.Body.String())
+			if tt.want != http.StatusOK {
+				assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+			}
 		})
 	}
 }
@@ -179,10 +239,11 @@ func TestRateLimit_KeysOnClientIPAndIgnoresSpoofedHeader(t *testing.T) {
 	})
 }
 
-func TestCacheClear_RequiresAuth(t *testing.T) {
+func TestCacheClear_RequiresAdminAuth(t *testing.T) {
 	setAuthEnv(t)
+	cfg := testAuthConfig(t)
 	r := chi.NewRouter()
-	r.With(middleware.Auth(testAuthConfig(t))).Post("/api/cache/clear", handlers.ClearCache)
+	r.With(middleware.Auth(cfg), middleware.RequireRole(auth.RoleAdmin)).Post("/api/cache/clear", handlers.ClearCache)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/cache/clear", nil)
 	w := httptest.NewRecorder()
@@ -191,6 +252,14 @@ func TestCacheClear_RequiresAuth(t *testing.T) {
 
 	req = httptest.NewRequest(http.MethodPost, "/api/cache/clear", nil)
 	req.Header.Set("Authorization", "Bearer "+issueTestToken(t, 1))
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusForbidden, w.Code)
+
+	adminTok, _, err := auth.IssueAccessToken(cfg, 1, auth.RoleAdmin)
+	require.NoError(t, err)
+	req = httptest.NewRequest(http.MethodPost, "/api/cache/clear", nil)
+	req.Header.Set("Authorization", "Bearer "+adminTok)
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusOK, w.Code)

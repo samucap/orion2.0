@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/samucap/orion2.0/internal/db"
 	"github.com/samucap/orion2.0/middleware"
@@ -14,16 +15,20 @@ import (
 
 type ChangeEmailRequest struct {
 	Email string `json:"email" validate:"required,email,max=254,safe_string"`
-	PW    string `json:"password" validate:"required,min=12,max=72"` // current password confirmation
+	PW    string `json:"password" validate:"required,min=12,max_bytes=72"` // current password confirmation
+}
+
+func (r *ChangeEmailRequest) Normalize() {
+	r.Email = strings.ToLower(strings.TrimSpace(r.Email))
 }
 
 type ChangePasswordRequest struct {
-	CurrentPW string `json:"current_password" validate:"required,min=12,max=72"`
-	NewPW     string `json:"password" validate:"required,min=12,max=72"` // new password
+	CurrentPW string `json:"current_password" validate:"required,min=12,max_bytes=72"`
+	NewPW     string `json:"password" validate:"required,strong_password"` // new password
 }
 
 type DeleteAccountRequest struct {
-	PW string `json:"password" validate:"required,min=12,max=72"`
+	PW string `json:"password" validate:"required,min=12,max_bytes=72"`
 }
 
 func UpdateProfile(w http.ResponseWriter, r *http.Request, req ChangeEmailRequest) {
@@ -67,11 +72,6 @@ func UpdateProfilePassword(w http.ResponseWriter, r *http.Request, req ChangePas
 	userID, ok := middleware.UserID(r.Context())
 	if !ok {
 		http.Error(w, `{"error":"Unauthorized"}`, http.StatusUnauthorized)
-		return
-	}
-
-	if err := validatePassword(req.NewPW); err != nil {
-		http.Error(w, `{"error":"New password does not meet complexity requirements"}`, http.StatusBadRequest)
 		return
 	}
 

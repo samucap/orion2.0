@@ -205,6 +205,12 @@ func TestValidateAndRotate_RoleFollowsLatestLookup(t *testing.T) {
 	second, err := svc.ValidateAndRotate(ctx, first.RefreshToken, fp)
 	require.NoError(t, err)
 	assert.Equal(t, RoleDemo, roleOf(t, second.AccessToken))
+
+	role = RoleAdmin
+	third, err := svc.ValidateAndRotate(ctx, second.RefreshToken, fp)
+	require.NoError(t, err)
+	assert.Equal(t, RoleAdmin, roleOf(t, third.AccessToken))
+	assert.WithinDuration(t, time.Now().Add(DefaultRefreshTTL), third.RefreshExpiresAt, 5*time.Second)
 }
 
 func roleOf(t *testing.T, token string) string {

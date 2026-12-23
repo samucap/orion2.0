@@ -8,8 +8,8 @@ import (
 	"math"
 	"net/http"
 	"os"
-	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,13 +19,14 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-// maxPasswordBytes is bcrypt's input limit; longer passwords fail to hash.
-const maxPasswordBytes = 72
-
-// AuthRequest represents the request body for signup/login
+// AuthRequest represents the request body for login.
 type AuthRequest struct {
 	Email string `json:"email" validate:"required,email,max=254,safe_string"`
-	PW    string `json:"password" validate:"required,min=12,max=72"`
+	PW    string `json:"password" validate:"required,min=12,max_bytes=72"`
+}
+
+func (r *AuthRequest) Normalize() {
+	r.Email = strings.ToLower(strings.TrimSpace(r.Email))
 }
 
 // AuthResponse represents the response body for successful auth
@@ -34,12 +35,17 @@ type AuthResponse struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-// SignupRequest represents the request body for signup
+// SignupRequest represents the request body for signup.
 type SignupRequest struct {
-	AuthRequest
+	Email string `json:"email" validate:"required,email,max=254,safe_string"`
+	PW    string `json:"password" validate:"required,strong_password"`
 }
 
-// LoginRequest represents the request body for login
+func (r *SignupRequest) Normalize() {
+	r.Email = strings.ToLower(strings.TrimSpace(r.Email))
+}
+
+// LoginRequest represents the request body for login.
 type LoginRequest struct {
 	AuthRequest
 }
@@ -58,14 +64,8 @@ func SetAuthConfig(cfg auth.Config) { authCfg = cfg }
 
 // Signup handles user registration
 // POST /api/auth/signup
-// Body: {"email": "user@example.com", "password": "Str0ng!Pass#2026"}
 func Signup(w http.ResponseWriter, r *http.Request, req SignupRequest) {
 	ctx := r.Context()
-
-	if err := validatePassword(req.PW); err != nil {
-		http.Error(w, `{"error":"Password must be 12-72 characters with uppercase, lowercase, digit, and special character"}`, http.StatusBadRequest)
-		return
-	}
 
 	hashedPW, err := hashPassword(req.PW)
 	if err != nil {
@@ -106,7 +106,7 @@ func Signup(w http.ResponseWriter, r *http.Request, req SignupRequest) {
 
 // Login handles user authentication
 // POST /api/auth
-// Body: {"email": "user@example.com", "password": "Str0ng!Pass#2026"}
+// TODO: review expires_at returned in token cuz it's returning timezone, but it should just return utc time
 func Login(w http.ResponseWriter, r *http.Request, req LoginRequest) {
 	ctx := r.Context()
 
@@ -210,7 +210,7 @@ func EnsureDemoUser(ctx context.Context) error {
 	if email == "" || password == "" {
 		return errors.New("DEMO_USER_EMAIL and DEMO_USER_PW must both be set")
 	}
-	if err := validatePassword(password); err != nil {
+	if err := middleware.ValidatePassword(password); err != nil {
 		return err
 	}
 
@@ -333,36 +333,6 @@ func dummyPasswordHash() []byte {
 		dummyHash = h
 	})
 	return dummyHash
-}
-
-var (
-	reUpper   = regexp.MustCompile(`[A-Z]`)
-	reLower   = regexp.MustCompile(`[a-z]`)
-	reDigit   = regexp.MustCompile(`[0-9]`)
-	reSpecial = regexp.MustCompile(`[!@#$%^&*()_+\-=\[\]{};':"\\|,.<>\/?~]`)
-)
-
-// validatePassword enforces password complexity requirements
-func validatePassword(password string) error {
-	if len(password) < 12 {
-		return errors.New("password too short")
-	}
-	if len(password) > maxPasswordBytes {
-		return errors.New("password exceeds 72 bytes")
-	}
-	if !reUpper.MatchString(password) {
-		return errors.New("password must contain at least one uppercase letter")
-	}
-	if !reLower.MatchString(password) {
-		return errors.New("password must contain at least one lowercase letter")
-	}
-	if !reDigit.MatchString(password) {
-		return errors.New("password must contain at least one digit")
-	}
-	if !reSpecial.MatchString(password) {
-		return errors.New("password must contain at least one special character")
-	}
-	return nil
 }
 
 const (

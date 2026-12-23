@@ -139,7 +139,8 @@ func main() {
 			// TODO: limit failed login attempts
 			r.Post("/", middleware.ValidateBody(handlers.Login))
 			r.Post("/demo", middleware.ValidateBody(handlers.DemoLogin))
-			r.Post("/signup", middleware.ValidateBody(handlers.Signup))
+			// TODO: re-enable this later
+			// r.Post("/signup", middleware.ValidateBody(handlers.Signup))
 			r.With(middleware.Auth(authCfg)).Post("/logout", handlers.Logout)
 			// Cookie-only auth: reject cross-site callers before reading the cookie.
 			r.With(middleware.RequireOrigin(allowedOrigins), middleware.RefreshToken).Post("/refresh-token", handlers.OpaqueRefresh)
@@ -150,20 +151,30 @@ func main() {
 			r.Use(middleware.Auth(authCfg))
 			r.Get("/events-v2", middleware.ValidateQuery(handlers.GetEventsV2))
 			r.Get("/top-nav", middleware.ValidateQuery(handlers.GetTopNav))
-			r.Get("/dashboard/stats", handlers.DashboardStats)
-			r.Get("/dashboard/trending", handlers.DashboardTrending)
-			r.Get("/dashboard/activity", handlers.DashboardActivity)
-			r.Get("/dashboard/treemap", handlers.DashboardTreemap)
-			r.Get("/dashboard/edge", handlers.DashboardEdge)
-			r.Get("/dashboard/whales", handlers.DashboardWhales)
-			r.Get("/dashboard/depth", handlers.DashboardDepth)
-			r.Get("/dashboard/correlation", handlers.DashboardCorrelation)
-			r.Get("/dashboard/arbitrage", handlers.DashboardArbitrage)
-			r.Get("/profile", handlers.Profile)
-			r.With(middleware.RequireRole(auth.RoleUser)).Put("/profile", middleware.ValidateBody(handlers.UpdateProfile))
-			r.With(middleware.RequireRole(auth.RoleUser)).Put("/profile/password", middleware.ValidateBody(handlers.UpdateProfilePassword))
-			r.With(middleware.RequireRole(auth.RoleUser)).Delete("/profile", middleware.ValidateBody(handlers.DeleteAccount))
-			r.With(middleware.RequireRole(auth.RoleUser)).Post("/cache/clear", handlers.ClearCache)
+			r.Route("/dashboard", func(r chi.Router) {
+				r.Get("/stats", handlers.DashboardStats)
+				r.Get("/trending", handlers.DashboardTrending)
+				r.Get("/activity", handlers.DashboardActivity)
+				r.Get("/treemap", handlers.DashboardTreemap)
+				r.Get("/edge", handlers.DashboardEdge)
+				r.Get("/whales", handlers.DashboardWhales)
+				r.Get("/depth", handlers.DashboardDepth)
+				r.Get("/correlation", handlers.DashboardCorrelation)
+				r.Get("/arbitrage", handlers.DashboardArbitrage)
+			})
+
+			r.Route("/profile", func(r chi.Router) {
+				r.Get("/", handlers.Profile)
+				r.Group(func(r chi.Router) {
+					r.Use(middleware.RequireRole(auth.RoleUser))
+					r.Put("/", middleware.ValidateBody(handlers.UpdateProfile))
+					r.Delete("/", middleware.ValidateBody(handlers.DeleteAccount))
+					// TODO: why do i need a separate route for updating password?
+					r.Put("/password", middleware.ValidateBody(handlers.UpdateProfilePassword))
+				})
+			})
+
+			r.With(middleware.RequireRole(auth.RoleAdmin)).Post("/cache/clear", handlers.ClearCache)
 		})
 	})
 

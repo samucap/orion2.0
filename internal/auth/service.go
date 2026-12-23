@@ -65,6 +65,7 @@ func (s *RefreshService) HashRefreshToken(raw string) (string, error) {
 	return hex.EncodeToString(h[:]), nil
 }
 
+// TODO: need to make this fingerprint with more info like IP
 // ComputeDeviceFingerprint derives a stable per-browser identifier from
 // User-Agent and Accept-Language. The client IP is excluded on purpose: it
 // changes many times a day for legitimate users (mobile handoffs, carrier
