@@ -149,9 +149,10 @@ func main() {
 		r.Group(func(r chi.Router) {
 			r.Use(middleware.RateLimit(5, 10))
 			r.Use(middleware.Auth(authCfg))
-			r.Get("/events-v2", middleware.ValidateQuery(handlers.GetEventsV2))
+			r.With(middleware.NoStore).Get("/events-v2", middleware.ValidateQuery(handlers.GetEventsV2))
 			r.Get("/top-nav", middleware.ValidateQuery(handlers.GetTopNav))
 			r.Route("/dashboard", func(r chi.Router) {
+				r.Use(middleware.NoStore)
 				r.Get("/stats", handlers.DashboardStats)
 				r.Get("/trending", handlers.DashboardTrending)
 				r.Get("/activity", handlers.DashboardActivity)
@@ -161,6 +162,7 @@ func main() {
 				r.Get("/depth", handlers.DashboardDepth)
 				r.Get("/correlation", handlers.DashboardCorrelation)
 				r.Get("/arbitrage", handlers.DashboardArbitrage)
+				r.With(middleware.RequireRole(auth.RoleAdmin)).Post("/refresh", handlers.DashboardRefresh)
 			})
 
 			r.Route("/profile", func(r chi.Router) {

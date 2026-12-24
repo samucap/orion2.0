@@ -20,20 +20,28 @@ import (
 func RequireOrigin(allowed []string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if origin := r.Header.Get("Origin"); origin != "" {
-				if !originAllowed(origin, allowed) {
-					slog.Warn("Rejected request from disallowed origin", "origin", origin, "path", r.URL.Path)
-					http.Error(w, `{"error":"Forbidden"}`, http.StatusForbidden)
-					return
-				}
-			} else if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
-				slog.Warn("Rejected cross-site request without Origin", "sec_fetch_site", site, "path", r.URL.Path)
+			if !requestOriginAllowed(r, allowed) {
 				http.Error(w, `{"error":"Forbidden"}`, http.StatusForbidden)
 				return
 			}
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+func requestOriginAllowed(r *http.Request, allowed []string) bool {
+	if origin := r.Header.Get("Origin"); origin != "" {
+		if !originAllowed(origin, allowed) {
+			slog.Warn("Rejected request from disallowed origin", "origin", origin, "path", r.URL.Path)
+			return false
+		}
+		return true
+	}
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+		slog.Warn("Rejected cross-site request without Origin", "sec_fetch_site", site, "path", r.URL.Path)
+		return false
+	}
+	return true
 }
 
 func originAllowed(origin string, allowed []string) bool {

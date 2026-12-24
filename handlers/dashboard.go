@@ -6,11 +6,21 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/samucap/orion2.0/internal/dashboard"
 	"github.com/samucap/orion2.0/internal/db"
 )
 
+var dashboardSvc = dashboard.NewService()
+
+// SetDashboardService overrides the package-level dashboard snapshot service.
+func SetDashboardService(svc *dashboard.Service) {
+	if svc != nil {
+		dashboardSvc = svc
+	}
+}
+
 func DashboardStats(w http.ResponseWriter, r *http.Request) {
-	stats, err := db.QueryDashboardStats(r.Context())
+	stats, err := dashboardSvc.Stats(r.Context())
 	if err != nil {
 		writeDashboardErr(w, "stats", err)
 		return
@@ -19,7 +29,7 @@ func DashboardStats(w http.ResponseWriter, r *http.Request) {
 }
 
 func DashboardTrending(w http.ResponseWriter, r *http.Request) {
-	rows, err := db.QueryTrendingMarkets(r.Context())
+	rows, err := dashboardSvc.Trending(r.Context())
 	if err != nil {
 		writeDashboardErr(w, "trending", err)
 		return
@@ -37,12 +47,23 @@ func DashboardActivity(w http.ResponseWriter, r *http.Request) {
 }
 
 func DashboardTreemap(w http.ResponseWriter, r *http.Request) {
-	rows, err := db.QueryTreemap(r.Context())
+	rows, err := dashboardSvc.Treemap(r.Context())
 	if err != nil {
 		writeDashboardErr(w, "treemap", err)
 		return
 	}
 	writeDashboardJSON(w, rows)
+}
+
+// DashboardRefresh handles POST /api/dashboard/refresh (admin only).
+// Manually refreshes the cached /stats, /trending, and /treemap snapshots.
+func DashboardRefresh(w http.ResponseWriter, r *http.Request) {
+	res, err := dashboardSvc.Refresh(r.Context())
+	if err != nil {
+		writeDashboardErr(w, "refresh", err)
+		return
+	}
+	writeDashboardJSON(w, res)
 }
 
 func DashboardEdge(w http.ResponseWriter, r *http.Request) {

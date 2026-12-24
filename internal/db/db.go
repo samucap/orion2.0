@@ -236,14 +236,31 @@ func QueryTopNav(ctx context.Context, cat string) ([]NavItem, error) {
 		}, nil
 	}
 
+	const maxTopNavSubcategories = 20
+
+	// Log-weighted trending score: prioritizes 24h volume (75%) while rewarding
+	// liquid subcategories (25%) without letting 100x larger liquidity drown out
+	// 24h velocity.
+	const trendingScoreExpr = `(0.75 * LN(1 + GREATEST(COALESCE(total_vol_24hr, 0), 0)) + 0.25 * LN(1 + GREATEST(COALESCE(total_liq, 0), 0)))`
+
 	parentTagID := "102982"
-	if cat != "" {
+	isSubcategoryQuery := cat != ""
+	if isSubcategoryQuery {
 		parentTagID = cat
 	}
 
-	// related holds the top 100 child tags by 24h volume. The LATERAL subquery
-	// is served by idx_tags_parent_vol24 (scripts/create_tags_indexes.sql).
-	q := `SELECT
+	outerWhere := `WHERE t.parent_tag_id = $1`
+	outerOrder := `ORDER BY COALESCE(t.total_vol_24hr, 0) DESC`
+	outerLimit := ``
+	if isSubcategoryQuery {
+		outerWhere += ` AND (COALESCE(t.total_vol_24hr, 0) > 0 OR COALESCE(t.total_liq, 0) > 0)`
+		outerOrder = `ORDER BY (0.75 * LN(1 + GREATEST(COALESCE(t.total_vol_24hr, 0), 0)) + 0.25 * LN(1 + GREATEST(COALESCE(t.total_liq, 0), 0))) DESC, COALESCE(t.total_vol_24hr, 0) DESC`
+		outerLimit = fmt.Sprintf(`LIMIT %d`, maxTopNavSubcategories)
+	}
+
+	// related holds the top 20 trending child tags by log-weighted 24h volume + liquidity.
+	// Served by idx_tags_parent_trending (scripts/create_tags_indexes.sql).
+	q := fmt.Sprintf(`SELECT
 		t.id,
 		t.label,
 		t.slug,
@@ -264,7 +281,7 @@ func QueryTopNav(ctx context.Context, cat string) ([]NavItem, error) {
 				'total_liq', rt.total_liq,
 				'total_markets', rt.total_markets
 			)
-			ORDER BY rt.total_vol_24hr DESC
+			ORDER BY rt.trending_score DESC, rt.total_vol_24hr DESC
 		) AS related
 		FROM (
 			SELECT
@@ -274,15 +291,18 @@ func QueryTopNav(ctx context.Context, cat string) ([]NavItem, error) {
 				COALESCE(total_vol, 0) AS total_vol,
 				COALESCE(total_vol_24hr, 0) AS total_vol_24hr,
 				COALESCE(total_liq, 0) AS total_liq,
-				COALESCE(total_markets, 0) AS total_markets
+				COALESCE(total_markets, 0) AS total_markets,
+				%s AS trending_score
 			FROM tags
 			WHERE parent_tag_id = t.id
-			ORDER BY COALESCE(total_vol_24hr, 0) DESC
-			LIMIT 100
+			  AND (COALESCE(total_vol_24hr, 0) > 0 OR COALESCE(total_liq, 0) > 0)
+			ORDER BY %s DESC, COALESCE(total_vol_24hr, 0) DESC
+			LIMIT %d
 		) AS rt
 	) AS r ON true
-	WHERE t.parent_tag_id = $1
-	ORDER BY COALESCE(t.total_vol_24hr, 0) DESC`
+	%s
+	%s
+	%s`, trendingScoreExpr, trendingScoreExpr, maxTopNavSubcategories, outerWhere, outerOrder, outerLimit)
 
 	rows, err := Pool.Query(ctx, q, parentTagID)
 	if err != nil {

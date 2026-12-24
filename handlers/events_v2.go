@@ -1,12 +1,16 @@
 package handlers
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -37,27 +41,41 @@ func ClearCache(w http.ResponseWriter, r *http.Request) {
 }
 
 // GetEventsV2Request is the allow-listed query for GET /api/events-v2.
-// IDs, limit, and offset are digits only; amounts may be decimals.
+// Uses Polymarket Gamma keyset pagination (after_cursor); offset is not supported.
+// IDs and limit are digits only; amounts may be decimals.
 type GetEventsV2Request struct {
 	TagID        string `json:"tag_id" validate:"omitempty,number,max=20"`
 	Cat          string `json:"cat" validate:"omitempty,number,max=20"`
 	Order        string `json:"order" validate:"omitempty,alphanum,max=32"`
 	Ascending    string `json:"ascending" validate:"omitempty,oneof=true false"`
 	Limit        string `json:"limit" validate:"omitempty,uint_lte=100"`
-	Active       string `json:"active" validate:"omitempty,oneof=true false"`
-	Closed       string `json:"closed" validate:"omitempty,oneof=true false"`
-	Offset       string `json:"offset" validate:"omitempty,uint_lte=10000"`
+	Closed       string `json:"closed" validate:"omitempty,oneof=true false any"`
+	AfterCursor  string `json:"after_cursor" validate:"omitempty,max=512,safe_string"`
+	EndDateMin   string `json:"end_date_min" validate:"omitempty,max=35,date_or_rfc3339"`
 	EndDateMax   string `json:"end_date_max" validate:"omitempty,max=35,date_or_rfc3339"`
 	StartDateMin string `json:"start_date_min" validate:"omitempty,max=35,date_or_rfc3339"`
-	SpreadMax    string `json:"spread_max" validate:"omitempty,numeric,max=20"`
-	RewardMin    string `json:"rewardMin" validate:"omitempty,numeric,max=20"`
+	StartDateMax string `json:"start_date_max" validate:"omitempty,max=35,date_or_rfc3339"`
 	VolumeMin    string `json:"volume_min" validate:"omitempty,numeric,max=20"`
+	VolumeMax    string `json:"volume_max" validate:"omitempty,numeric,max=20"`
 	LiquidityMin string `json:"liquidity_min" validate:"omitempty,numeric,max=20"`
+	LiquidityMax string `json:"liquidity_max" validate:"omitempty,numeric,max=20"`
 	ExcludeTagID string `json:"exclude_tag_id" validate:"omitempty,number,max=20"`
 }
 
+// gammaKeysetEventsResponse matches Polymarket Gamma's GET /events/keyset payload.
+type gammaKeysetEventsResponse struct {
+	Events     []RawGammaEvent `json:"events"`
+	NextCursor string          `json:"next_cursor,omitempty"`
+}
+
+// V2EventsResponse is the keyset-paginated response returned by GET /api/events-v2.
+type V2EventsResponse struct {
+	Events     []V2Event `json:"events"`
+	NextCursor string    `json:"next_cursor,omitempty"`
+}
+
 const (
-	gammaEventsURL = "https://gamma-api.polymarket.com/events"
+	gammaEventsKeysetURL = "https://gamma-api.polymarket.com/events/keyset"
 	// maxGammaResponseBytes bounds memory used per upstream response.
 	maxGammaResponseBytes = 10 << 20
 )
@@ -65,8 +83,8 @@ const (
 // gammaClient bounds every upstream call; http.DefaultClient has no timeout.
 var gammaClient = &http.Client{Timeout: 10 * time.Second}
 
-// BuildGammaEventsURL builds the Polymarket Gamma events URL from a validated
-// request. Values are encoded with url.Values, so no input can add or
+// BuildGammaEventsURL builds the Polymarket Gamma /events/keyset URL from a
+// validated request. Values are encoded with url.Values, so no input can add or
 // override query parameters.
 func BuildGammaEventsURL(req GetEventsV2Request) string {
 	orDefault := func(val, fallback string) string {
@@ -77,11 +95,9 @@ func BuildGammaEventsURL(req GetEventsV2Request) string {
 	}
 
 	q := url.Values{}
-	q.Set("archived", "false")
 	q.Set("include_chat", "false")
 	q.Set("cyom", "false")
 	q.Set("include_template", "false")
-	q.Set("active", orDefault(req.Active, "true"))
 	q.Set("closed", orDefault(req.Closed, "false"))
 	q.Set("ascending", orDefault(req.Ascending, "false"))
 	q.Set("limit", orDefault(req.Limit, "50"))
@@ -97,13 +113,15 @@ func BuildGammaEventsURL(req GetEventsV2Request) string {
 	}
 
 	optional := []struct{ key, val string }{
+		{"after_cursor", req.AfterCursor},
 		{"volume_min", req.VolumeMin},
+		{"volume_max", req.VolumeMax},
 		{"liquidity_min", req.LiquidityMin},
-		{"offset", req.Offset},
+		{"liquidity_max", req.LiquidityMax},
+		{"end_date_min", req.EndDateMin},
 		{"end_date_max", req.EndDateMax},
 		{"start_date_min", req.StartDateMin},
-		{"spread_max", req.SpreadMax},
-		{"reward_min", req.RewardMin},
+		{"start_date_max", req.StartDateMax},
 		{"exclude_tag_id", req.ExcludeTagID},
 	}
 	for _, p := range optional {
@@ -112,7 +130,7 @@ func BuildGammaEventsURL(req GetEventsV2Request) string {
 		}
 	}
 
-	return gammaEventsURL + "?" + q.Encode()
+	return gammaEventsKeysetURL + "?" + q.Encode()
 }
 
 // GetEventsV2 handles GET /events-v2 endpoint
@@ -141,32 +159,38 @@ func GetEventsV2(w http.ResponseWriter, r *http.Request, req GetEventsV2Request)
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnprocessableEntity {
+		slog.Warn("Gamma rejected keyset query", "status", resp.StatusCode)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"error":"Invalid query parameters or cursor"}`))
+		return
+	}
+
 	if resp.StatusCode != http.StatusOK {
 		slog.Error("Gamma returned non-200", "status", resp.StatusCode)
 		writeUpstreamError(http.StatusBadGateway)
 		return
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxGammaResponseBytes))
 	if err != nil {
 		slog.Error("Failed to read Gamma response", "error", err)
 		writeUpstreamError(http.StatusBadGateway)
 		return
 	}
 
-	// Parse into typed structs
-	var rawEvents []RawGammaEvent
-	if err := json.Unmarshal(body, &rawEvents); err != nil {
-		slog.Error("Failed to parse Gamma response", "error", err)
+	// Parse keyset response envelope into typed structs
+	var keysetResp gammaKeysetEventsResponse
+	if err := json.Unmarshal(body, &keysetResp); err != nil {
+		slog.Error("Failed to parse Gamma keyset response", "error", err)
 		writeUpstreamError(http.StatusBadGateway)
 		return
 	}
+	rawEvents := keysetResp.Events
 
-	// Load leagues map (cached for performance)
-	leaguesBySlug, err := db.QueryAllLeagues(ctx)
-	if err != nil {
-		leaguesBySlug = map[string]db.League{}
-	}
+	// Load static league metadata (cached for 15m; live event prices are never cached)
+	leaguesBySlug := loadLeaguesCached(ctx)
 
 	// Identify sports events and collect team names + league slugs in a single pass
 	var teamLabels []string
@@ -234,10 +258,7 @@ func GetEventsV2(w http.ResponseWriter, r *http.Request, req GetEventsV2Request)
 		targetLeagues = append(targetLeagues, slug)
 	}
 
-	teamsByName, err := db.QueryTeamsResolved(ctx, dedupedLabels, targetLeagues)
-	if err != nil {
-		teamsByName = map[string]db.PlyMktTeam{}
-	}
+	teamsByName := loadTeamsCached(ctx, dedupedLabels, targetLeagues)
 
 	// Sort sports markets so moneyline appears first (ensures Outcomes[0] uses moneyline)
 	for i := range rawEvents {
@@ -246,43 +267,89 @@ func GetEventsV2(w http.ResponseWriter, r *http.Request, req GetEventsV2Request)
 		}
 	}
 
-	// Transform each event using V2 logic with caching
+	// Transform each event using fresh live market data (never serve cached prices/volumes)
 	v2Events := make([]V2Event, 0, len(rawEvents))
-
 	for _, raw := range rawEvents {
-		// Check cache first
-		var v2Event *V2Event
-		if eventCache != nil {
-			cacheKey := fmt.Sprintf("enriched:%s", raw.ID)
-			if cachedData, found := eventCache.Get(ctx, cacheKey); found {
-				var cachedEvent V2Event
-				if err := json.Unmarshal(cachedData, &cachedEvent); err == nil {
-					v2Event = &cachedEvent
-				}
-			}
-		}
-
-		// Transform if not cached
+		v2Event := TransformEventV2(raw, teamsByName, leaguesBySlug)
 		if v2Event == nil {
-			v2Event = TransformEventV2(raw, teamsByName, leaguesBySlug)
-			if v2Event == nil {
-				continue
-			}
-
-			// Cache the result
-			if eventCache != nil {
-				cacheKey := fmt.Sprintf("enriched:%s", raw.ID)
-				if eventData, err := json.Marshal(v2Event); err == nil {
-					eventCache.Set(ctx, cacheKey, eventData, 10*time.Minute)
-				}
-			}
+			continue
 		}
-
 		v2Events = append(v2Events, *v2Event)
 	}
 
-	// Return V2 response (array of events directly)
+	// Return V2 keyset response (events + next_cursor for pagination)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(v2Events)
+	json.NewEncoder(w).Encode(V2EventsResponse{
+		Events:     v2Events,
+		NextCursor: keysetResp.NextCursor,
+	})
+}
+
+const (
+	leaguesMetaCacheKey = "meta:leagues"
+	leaguesMetaCacheTTL = 15 * time.Minute
+	teamsMetaCacheTTL   = 10 * time.Minute
+)
+
+func loadLeaguesCached(ctx context.Context) map[string]db.League {
+	if eventCache != nil {
+		if cached, found := eventCache.Get(ctx, leaguesMetaCacheKey); found {
+			var leagues map[string]db.League
+			if err := json.Unmarshal(cached, &leagues); err == nil {
+				return leagues
+			}
+		}
+	}
+
+	leagues, err := db.QueryAllLeagues(ctx)
+	if err != nil {
+		return map[string]db.League{}
+	}
+
+	if eventCache != nil {
+		if raw, err := json.Marshal(leagues); err == nil {
+			eventCache.Set(ctx, leaguesMetaCacheKey, raw, leaguesMetaCacheTTL)
+		}
+	}
+	return leagues
+}
+
+func loadTeamsCached(ctx context.Context, labels, leagues []string) map[string]db.PlyMktTeam {
+	if len(labels) == 0 || len(leagues) == 0 {
+		return map[string]db.PlyMktTeam{}
+	}
+
+	var cacheKey string
+	if eventCache != nil {
+		sortedLabels := append([]string(nil), labels...)
+		sortedLeagues := append([]string(nil), leagues...)
+		sort.Strings(sortedLabels)
+		sort.Strings(sortedLeagues)
+
+		h := sha256.New()
+		h.Write([]byte(strings.Join(sortedLeagues, ",")))
+		h.Write([]byte("|"))
+		h.Write([]byte(strings.Join(sortedLabels, ",")))
+		cacheKey = fmt.Sprintf("meta:teams:%s", hex.EncodeToString(h.Sum(nil))[:16])
+
+		if cached, found := eventCache.Get(ctx, cacheKey); found {
+			var teams map[string]db.PlyMktTeam
+			if err := json.Unmarshal(cached, &teams); err == nil {
+				return teams
+			}
+		}
+	}
+
+	teams, err := db.QueryTeamsResolved(ctx, labels, leagues)
+	if err != nil {
+		return map[string]db.PlyMktTeam{}
+	}
+
+	if eventCache != nil && cacheKey != "" {
+		if raw, err := json.Marshal(teams); err == nil {
+			eventCache.Set(ctx, cacheKey, raw, teamsMetaCacheTTL)
+		}
+	}
+	return teams
 }

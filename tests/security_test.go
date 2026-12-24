@@ -128,18 +128,20 @@ func TestValidateQuery_EventsV2(t *testing.T) {
 		want  int
 	}{
 		{"empty", "", http.StatusOK},
-		{"typical", "tag_id=100215&limit=20&offset=40&order=volume24hr&ascending=false&end_date_max=2026-01-01", http.StatusOK},
+		{"typical", "tag_id=100215&limit=20&after_cursor=abc123_-XYZ&order=volume24hr&ascending=false&end_date_max=2026-01-01", http.StatusOK},
+		{"closed any", "closed=any", http.StatusOK},
 		{"rfc3339 date", "start_date_min=2026-01-01T00:00:00Z", http.StatusOK},
 		{"decimal amount", "volume_min=1000.5", http.StatusOK},
+		{"offset rejected on keyset", "offset=40", http.StatusBadRequest},
 		{"unknown param", "tag_id=1&admin=true", http.StatusBadRequest},
 		{"repeated param", "tag_id=1&tag_id=2", http.StatusBadRequest},
 		{"injected param in date", "end_date_max=" + url.QueryEscape("2026-01-01&limit=1000"), http.StatusBadRequest},
 		{"injected param in order", "order=" + url.QueryEscape("volume&closed=true"), http.StatusBadRequest},
 		{"limit too large", "limit=101", http.StatusBadRequest},
 		{"negative limit", "limit=-1", http.StatusBadRequest},
-		{"offset too large", "offset=10001", http.StatusBadRequest},
+		{"cursor too long", "after_cursor=" + strings.Repeat("a", 513), http.StatusBadRequest},
 		{"non-digit tag id", "tag_id=1.5", http.StatusBadRequest},
-		{"bad boolean", "active=yes", http.StatusBadRequest},
+		{"bad closed", "closed=yes", http.StatusBadRequest},
 		{"invalid calendar date", "end_date_max=2026-99-99", http.StatusBadRequest},
 		{"non-date string", "start_date_min=not-a-date", http.StatusBadRequest},
 		{"semicolon separator", "tag_id=1;limit=2", http.StatusBadRequest},
@@ -178,16 +180,19 @@ func TestValidateQuery_TopNavRejectsNonNumericCat(t *testing.T) {
 
 func TestBuildGammaEventsURL_EncodesValues(t *testing.T) {
 	raw := handlers.BuildGammaEventsURL(handlers.GetEventsV2Request{
-		TagID:      "100215",
-		EndDateMax: "2026-01-01T00:00:00+02:00",
+		TagID:       "100215",
+		AfterCursor: "wTokABc_123-xyz",
+		EndDateMax:  "2026-01-01T00:00:00+02:00",
 	})
 	u, err := url.Parse(raw)
 	require.NoError(t, err)
 	q := u.Query()
 	assert.Equal(t, "gamma-api.polymarket.com", u.Host)
-	assert.Equal(t, "/events", u.Path)
+	assert.Equal(t, "/events/keyset", u.Path)
 	assert.Equal(t, "100215", q.Get("tag_id"))
 	assert.Equal(t, "true", q.Get("related_tags"))
+	assert.Equal(t, "wTokABc_123-xyz", q.Get("after_cursor"))
+	assert.Equal(t, "", q.Get("offset"), "offset must never be sent to /events/keyset")
 	assert.Equal(t, "2026-01-01T00:00:00+02:00", q.Get("end_date_max"), "+ must be percent-encoded, not decoded as a space")
 	assert.Equal(t, "50", q.Get("limit"))
 	assert.Equal(t, "volume24hr", q.Get("order"))

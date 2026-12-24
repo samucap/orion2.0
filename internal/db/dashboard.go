@@ -112,8 +112,11 @@ func QueryDashboardStats(ctx context.Context) (DashboardStats, error) {
 	}
 	const q = `
 WITH asof AS (SELECT max(updated_at) t FROM plymkt_markets),
-live AS (
-	SELECT volume_24hr, liquidity_clob
+live_agg AS (
+	SELECT
+		coalesce(sum(liquidity_clob), 0) tvl,
+		coalesce(sum(volume_24hr), 0) vol24h,
+		count(*) active_markets
 	FROM plymkt_markets
 	WHERE ` + liveMarketsWhere + `
 ),
@@ -146,13 +149,13 @@ traders AS (
 SELECT
 	(SELECT t FROM asof),
 	to_timestamp((SELECT t FROM tr_mx)),
-	(SELECT coalesce(sum(liquidity_clob), 0) FROM live),
-	(SELECT coalesce(sum(volume_24hr), 0) FROM live),
+	(SELECT tvl FROM live_agg),
+	(SELECT vol24h FROM live_agg),
 	coalesce((SELECT s FROM oi_latest), 0),
 	(SELECT s FROM oi_prior),
 	(SELECT cur FROM traders),
 	(SELECT prev FROM traders),
-	(SELECT count(*) FROM live)`
+	(SELECT active_markets FROM live_agg)`
 
 	var stats DashboardStats
 	var oiPrev *float64

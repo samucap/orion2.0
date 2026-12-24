@@ -4,3 +4,4 @@ output
 .cursor
 *.DS_Store
 .grok
+.agents
