@@ -77,7 +77,8 @@ type V2EventsResponse struct {
 const (
 	gammaEventsKeysetURL = "https://gamma-api.polymarket.com/events/keyset"
 	// maxGammaResponseBytes bounds memory used per upstream response.
-	maxGammaResponseBytes = 10 << 20
+	// /events/keyset includes nested markets/rewards/teams and can exceed 10 MiB at limit=50.
+	maxGammaResponseBytes = 50 << 20
 )
 
 // gammaClient bounds every upstream call; http.DefaultClient has no timeout.
@@ -173,17 +174,15 @@ func GetEventsV2(w http.ResponseWriter, r *http.Request, req GetEventsV2Request)
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxGammaResponseBytes))
-	if err != nil {
-		slog.Error("Failed to read Gamma response", "error", err)
-		writeUpstreamError(http.StatusBadGateway)
-		return
-	}
-
-	// Parse keyset response envelope into typed structs
+	// Stream-decode bounded response directly to avoid buffering 10+ MiB in memory.
+	lr := &io.LimitedReader{R: resp.Body, N: maxGammaResponseBytes}
 	var keysetResp gammaKeysetEventsResponse
-	if err := json.Unmarshal(body, &keysetResp); err != nil {
-		slog.Error("Failed to parse Gamma keyset response", "error", err)
+	if err := json.NewDecoder(lr).Decode(&keysetResp); err != nil {
+		if lr.N == 0 {
+			slog.Error("Gamma keyset response exceeded size limit", "limit_bytes", maxGammaResponseBytes)
+		} else {
+			slog.Error("Failed to parse Gamma keyset response", "error", err)
+		}
 		writeUpstreamError(http.StatusBadGateway)
 		return
 	}
